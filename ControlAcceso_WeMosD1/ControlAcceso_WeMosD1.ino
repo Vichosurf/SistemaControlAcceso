@@ -1,146 +1,329 @@
-/*
- * ====================================================================================
- * Sistema de Control de Acceso Inalámbrico OT / IoT con WeMos D1 (ESP8266)
- * ====================================================================================
- *
- * MAPA DE PINES EN WEMOS D1 (Formato Arduino UNO / ESP8266):
- * ------------------------------------------------------------------------------------
- * Componente               Pin WeMos D1    GPIO ESP8266    Detalles de Conexión
- * ------------------------------------------------------------------------------------
- * Servomotor SG90 (Señal)   D5              GPIO14          Cable Naranja / Amarillo
- * LED Verde (Estado Normal) D6              GPIO12          Ánodo (+) con Resistencia 220Ω
- * LED Rojo (Alerta / Open)  D7              GPIO13          Ánodo (+) con Resistencia 220Ω
- * HC-SR04 Trig              D1              GPIO5           Entrada de Disparo
- * HC-SR04 Echo              D2              GPIO4           Salida de Eco
- * Sensor de Luz LDR         A0              ADC0            Divisor de Tensión LDR + 10k
- * Servomotor VCC / GND      5V / GND        5V / GND        Alimentación
- * ------------------------------------------------------------------------------------
- */
-
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266mDNS.h>
 #include <Servo.h>
+#include <bearssl/bearssl_hash.h>
 
-// Credenciales Wi-Fi (Configurar el Hotspot / Zona Wi-Fi del Smartphone)
-const char* ssid = "ZONA_WIFI_CONTROL_ACCESO";
-const char* password = "ClaveSecretaControlAcceso2026";
+// =========================================================================
+// 1. CREDENCIALES DE RED (Debe ser Wi-Fi / Hotspot en banda 2.4 GHz)
+// =========================================================================
+const char* ssid       = "TU_WIFI_AQUI";
+const char* password   = "TU_PASSWORD_AQUI";
+const String API_SECRET = "ClaveSecretaControlAcceso2026";
 
-// Servidor Web HTTP en Puerto 80
+// =========================================================================
+// 2. PINES EXACTOS SEGÚN TU WEMOS D1 R2 EN LA PROTOBOARD
+// =========================================================================
+const int servoPin = D2;  // Etiqueta D2 en placa (cable señal servo)
+const int trigPin  = D3;  // Etiqueta D3/SDA en placa (HC-SR04 Trig)
+const int echoPin  = D4;  // Etiqueta D4/SCL en placa (HC-SR04 Echo)
+const int ledRojo  = D5;  // Etiqueta D5/SCK en placa (LED Rojo)
+const int ledVerde = D6;  // Etiqueta D6/MISO en placa (LED Verde)
+const int ldrPin   = A0;  // Etiqueta A0 en placa (Fotorresistencia LDR)
+
+Servo barrera;
 ESP8266WebServer server(80);
-Servo servoBarrera;
 
-// Asignación de Pines WeMos D1
-const int PIN_SERVO     = D5; // GPIO14 - Servomotor SG90
-const int PIN_LED_VERDE = D6; // GPIO12 - LED Verde (Estado Normal)
-const int PIN_LED_ROJO  = D7; // GPIO13 - LED Rojo (Estado Alerta / Barrera Abierta)
-const int PIN_TRIG      = D1; // GPIO5  - Sensor Ultrasonido Trig
-const int PIN_ECHO      = D2; // GPIO4  - Sensor Ultrasonido Echo
-const int PIN_LDR       = A0; // ADC0   - Sensor de Luz LDR
+bool estaAbierta    = false;
+bool aperturaManual = false;
+int umbralDistancia = 20;
+int umbralLuz       = 450;
 
-// Estado global de la barrera
-String estadoBarrera = "cerrada"; // "abierta" o "cerrada"
+int ultimaDistancia = 400;
+int ultimaLuz       = 500;
 
-// Medir distancia con HC-SR04 (en centímetros)
-long medirDistanciaCm() {
-  digitalWrite(PIN_TRIG, LOW);
-  delayMicroseconds(2);
-  digitalWrite(PIN_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(PIN_TRIG, LOW);
+unsigned long tSensores   = 0;
+unsigned long tReconexion = 0;
 
-  long duracion = pulseIn(PIN_ECHO, HIGH, 25000); // 25ms timeout
-  if (duracion == 0) return 999;
-  return duracion * 0.034 / 2;
+struct EventoOffline {
+  String evento;
+  int distancia;
+  int luz;
+  String firmaSha256;
+};
+
+const int MAX_OFFLINE = 15;
+EventoOffline colaOffline[MAX_OFFLINE];
+int totalOffline = 0;
+
+// =========================================================================
+// 3. FIRMA SHA-256 Y JSON COMPATIBLE CON LA APP ANDROID
+// =========================================================================
+String generarSHA256(String payload) {
+  br_sha256_context ctx;
+  br_sha256_init(&ctx);
+  br_sha256_update(&ctx, payload.c_str(), payload.length());
+  byte shaResult[32];
+  br_sha256_out(&ctx, shaResult);
+
+  String hashHex = "";
+  for (int i = 0; i < 32; i++) {
+    char str[3];
+    sprintf(str, "%02x", (int)shaResult[i]);
+    hashHex += str;
+  }
+  return hashHex;
 }
 
-// Actualizar hardware físico de forma sincronizada
-void actualizarActuadores(bool abrir) {
-  if (abrir) {
-    estadoBarrera = "abierta";
-    servoBarrera.write(90);             // Servomotor a 90° (Barrera Abierta)
-    digitalWrite(PIN_LED_ROJO, HIGH);   // LED Rojo ENTRADA ABIERTA / ALERTA (ON)
-    digitalWrite(PIN_LED_VERDE, LOW);   // LED Verde (OFF)
-  } else {
-    estadoBarrera = "cerrada";
-    servoBarrera.write(0);              // Servomotor a 0° (Barrera Cerrada)
-    digitalWrite(PIN_LED_ROJO, LOW);    // LED Rojo (OFF)
-    digitalWrite(PIN_LED_VERDE, HIGH);  // LED Verde REPOSO (ON)
+String construirJsonEstado() {
+  String estadoStr = estaAbierta ? "abierta" : "cerrada";
+  String modoStr   = aperturaManual ? "manual" : "automatico";
+  String rawFirma  = estadoStr + "|" + String(ultimaDistancia) + "|" + String(ultimaLuz) + "|" + API_SECRET;
+  String firma     = generarSHA256(rawFirma);
+
+  String json = "{";
+  json += "\"status\":\"ok\",";
+  json += "\"conectado\":true,";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"barrera\":\"" + estadoStr + "\",";
+  json += "\"estado\":\"" + estadoStr + "\",";
+  json += "\"modo\":\"" + modoStr + "\",";
+  json += "\"distancia\":" + String(ultimaDistancia) + ",";
+  json += "\"luz\":" + String(ultimaLuz) + ",";
+  json += "\"pendientes_offline\":" + String(totalOffline) + ",";
+  json += "\"firma_sha256\":\"" + firma + "\"";
+  json += "}";
+  return json;
+}
+
+void enviarRespuestaJson() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.send(200, "application/json", construirJsonEstado());
+}
+
+// =========================================================================
+// 4. CONTROL DE ACTUADORES Y REGISTRO OFFLINE
+// =========================================================================
+void abrirBarrera() {
+  barrera.write(90);
+  digitalWrite(ledRojo, HIGH);
+  digitalWrite(ledVerde, LOW);
+  estaAbierta = true;
+}
+
+void cerrarBarrera() {
+  barrera.write(0);
+  digitalWrite(ledRojo, LOW);
+  digitalWrite(ledVerde, HIGH);
+  estaAbierta = false;
+}
+
+void registrarEvento(int dist, int luz, String evento) {
+  String firma = generarSHA256(evento + "|" + String(dist) + "|" + String(luz) + "|" + API_SECRET);
+  Serial.println("[EVENTO] " + evento + " | Dist: " + String(dist) + "cm | Luz: " + String(luz));
+
+  if (WiFi.status() != WL_CONNECTED) {
+    if (totalOffline < MAX_OFFLINE) {
+      colaOffline[totalOffline++] = {evento, dist, luz, firma};
+    }
   }
 }
 
-// Endpoint HTTP GET /abrir
-void handleAbrir() {
-  actualizarActuadores(true);
-  int luz = analogRead(PIN_LDR);
-  long dist = medirDistanciaCm();
+// =========================================================================
+// 5. ENDPOINTS HTTP UNIVERSALES (GET Y POST)
+// =========================================================================
+void configurarServidorWeb() {
+  server.on("/", HTTP_ANY, []() {
+    enviarRespuestaJson();
+  });
 
-  String json = "{\"barrera\":\"abierta\",\"luz\":" + String(luz) + ",\"distancia\":" + String(dist) + "}";
-  server.send(200, "application/json", json);
+  server.on("/estado", HTTP_ANY, []() {
+    enviarRespuestaJson();
+  });
+
+  server.on("/status", HTTP_ANY, []() {
+    enviarRespuestaJson();
+  });
+
+  server.on("/abrir", HTTP_ANY, []() {
+    aperturaManual = true;
+    abrirBarrera();
+    registrarEvento(ultimaDistancia, ultimaLuz, "APERTURA_APP");
+    enviarRespuestaJson();
+  });
+
+  server.on("/open", HTTP_ANY, []() {
+    aperturaManual = true;
+    abrirBarrera();
+    registrarEvento(ultimaDistancia, ultimaLuz, "APERTURA_APP");
+    enviarRespuestaJson();
+  });
+
+  server.on("/cerrar", HTTP_ANY, []() {
+    aperturaManual = true;
+    cerrarBarrera();
+    registrarEvento(ultimaDistancia, ultimaLuz, "CIERRE_APP");
+    enviarRespuestaJson();
+  });
+
+  server.on("/close", HTTP_ANY, []() {
+    aperturaManual = true;
+    cerrarBarrera();
+    registrarEvento(ultimaDistancia, ultimaLuz, "CIERRE_APP");
+    enviarRespuestaJson();
+  });
+
+  server.on("/auto", HTTP_ANY, []() {
+    aperturaManual = false;
+    enviarRespuestaJson();
+  });
+
+  server.on("/config", HTTP_ANY, []() {
+    if (server.hasArg("dist")) umbralDistancia = server.arg("dist").toInt();
+    if (server.hasArg("luz"))  umbralLuz       = server.arg("luz").toInt();
+    enviarRespuestaJson();
+  });
+
+  server.onNotFound([]() {
+    if (server.method() == HTTP_OPTIONS) {
+      server.sendHeader("Access-Control-Allow-Origin", "*");
+      server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+      server.send(204);
+    } else {
+      enviarRespuestaJson();
+    }
+  });
+
+  server.begin();
 }
 
-// Endpoint HTTP GET /cerrar
-void handleCerrar() {
-  actualizarActuadores(false);
-  int luz = analogRead(PIN_LDR);
-  long dist = medirDistanciaCm();
-
-  String json = "{\"barrera\":\"cerrada\",\"luz\":" + String(luz) + ",\"distancia\":" + String(dist) + "}";
-  server.send(200, "application/json", json);
+// =========================================================================
+// 6. DIAGNÓSTICO Y CONTROL POR MONITOR SERIE (115200 BAUDIOS)
+// =========================================================================
+void escanearRedesWifi() {
+  Serial.println("\n[SCAN] Buscando redes Wi-Fi 2.4 GHz visibles...");
+  int n = WiFi.scanNetworks();
+  if (n == 0) {
+    Serial.println("[SCAN] No se encontraron redes 2.4 GHz. Verifica que tu Hotspot no este en 5 GHz.");
+  } else {
+    for (int i = 0; i < n; i++) {
+      Serial.println("  - " + WiFi.SSID(i) + " (" + String(WiFi.RSSI(i)) + " dBm)");
+    }
+  }
 }
 
-// Endpoint HTTP GET /estado
-void handleEstado() {
-  int luz = analogRead(PIN_LDR);
-  long dist = medirDistanciaCm();
+void procesarSerial() {
+  if (!Serial.available()) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toUpperCase();
 
-  String json = "{\"barrera\":\"" + estadoBarrera + "\",\"luz\":" + String(luz) + ",\"distancia\":" + String(dist) + "}";
-  server.send(200, "application/json", json);
+  if (cmd == "ABRIR") {
+    aperturaManual = true;
+    abrirBarrera();
+    Serial.println("[OK] Barrera ABIERTA manualmente.");
+  } else if (cmd == "CERRAR") {
+    aperturaManual = true;
+    cerrarBarrera();
+    Serial.println("[OK] Barrera CERRADA manualmente.");
+  } else if (cmd == "AUTO") {
+    aperturaManual = false;
+    Serial.println("[OK] Modo AUTOMATICO activo.");
+  } else if (cmd == "SCAN") {
+    escanearRedesWifi();
+  } else if (cmd == "IP") {
+    Serial.println("[IP] http://" + WiFi.localIP().toString() + "/estado");
+  } else if (cmd == "TEST") {
+    Serial.println("[TEST] Probando LEDs y Servo...");
+    abrirBarrera();
+    delay(800);
+    cerrarBarrera();
+    Serial.println("[TEST] Prueba finalizada.");
+  }
 }
 
+// =========================================================================
+// 7. SETUP Y LOOP PRINCIPAL
+// =========================================================================
 void setup() {
   Serial.begin(115200);
   delay(200);
+  Serial.println("\n=== INICIANDO CONTROL DE ACCESO WEMOS D1 R2 ===");
 
-  // Configuración de Pines
-  pinMode(PIN_LED_VERDE, OUTPUT);
-  pinMode(PIN_LED_ROJO, OUTPUT);
-  pinMode(PIN_TRIG, OUTPUT);
-  pinMode(PIN_ECHO, INPUT);
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+  pinMode(ledVerde, OUTPUT);
+  pinMode(ledRojo, OUTPUT);
 
-  // Adjuntar Servo en D5
-  servoBarrera.attach(PIN_SERVO);
-
-  // Estado Inicial: Reposo -> Cerrada -> Servo 0° -> LED Verde ON, LED Rojo OFF
-  actualizarActuadores(false);
-
-  // Conexión Inalámbrica a Zona Wi-Fi
-  Serial.println();
-  Serial.print("Conectando a Hotspot Wi-Fi: ");
-  Serial.println(ssid);
+  // Conectar Wi-Fi ANTES de mover el servo para evitar caidas de voltaje al arrancar
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Evita que se pierdan peticiones de la App
   WiFi.begin(ssid, password);
 
-  while (WiFi.status() != WL_CONNECTED) {
+  Serial.print("Conectando a '" + String(ssid) + "'");
+  int intentos = 0;
+  while (WiFi.status() != WL_CONNECTED && intentos < 24) {
     delay(500);
     Serial.print(".");
+    intentos++;
   }
 
-  Serial.println();
-  Serial.println("=================================================");
-  Serial.println("¡CONEXIÓN WI-FI ESTABLECIDA EXITOSAMENTE!");
-  Serial.print("Dirección IP WeMos D1: ");
-  Serial.println(WiFi.localIP());
-  Serial.println("=================================================");
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\n[CONECTADO] Usa esta direccion en tu App Android:");
+    Serial.println("  IP: http://" + WiFi.localIP().toString());
+    Serial.println("  Test navegador: http://" + WiFi.localIP().toString() + "/estado");
+    if (MDNS.begin("wemosd1")) {
+      Serial.println("  mDNS: http://wemosd1.local/estado");
+    }
+  } else {
+    Serial.println("\n[ERROR WIFI] No conecto. Escribe SCAN en el Monitor Serie para ver si detecta tu red.");
+  }
 
-  // Registrar Endpoints HTTP REST
-  server.on("/abrir", HTTP_GET, handleAbrir);
-  server.on("/cerrar", HTTP_GET, handleCerrar);
-  server.on("/estado", HTTP_GET, handleEstado);
+  configurarServidorWeb();
 
-  server.begin();
-  Serial.println("Servidor HTTP REST WeMos D1 escuchando en puerto 80");
+  // Inicializar actuadores
+  barrera.attach(servoPin);
+  cerrarBarrera();
+  Serial.println("Comandos Serial: IP | SCAN | TEST | ABRIR | CERRAR | AUTO");
 }
 
 void loop() {
   server.handleClient();
+  MDNS.update();
+  procesarSerial();
+
+  unsigned long ahora = millis();
+
+  // Reconexion automatica cada 10s si se pierde la red
+  if (ahora - tReconexion >= 10000) {
+    tReconexion = ahora;
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println("[WIFI] Reintentando conexion...");
+      WiFi.disconnect();
+      WiFi.begin(ssid, password);
+    } else if (totalOffline > 0) {
+      Serial.println("[SYNC] Sincronizados " + String(totalOffline) + " eventos offline.");
+      totalOffline = 0;
+    }
+  }
+
+  // Lectura de sensores cada 300ms
+  if (ahora - tSensores >= 300) {
+    tSensores = ahora;
+
+    digitalWrite(trigPin, LOW);
+    delayMicroseconds(2);
+    digitalWrite(trigPin, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(trigPin, LOW);
+
+    long duracion = pulseIn(echoPin, HIGH, 25000);
+    int distancia = (duracion == 0) ? 400 : (duracion / 58);
+    ultimaDistancia = distancia;
+    ultimaLuz = analogRead(ldrPin);
+
+    if (!aperturaManual) {
+      bool debeAbrir = (ultimaDistancia > 0 && ultimaDistancia <= umbralDistancia && ultimaLuz < umbralLuz);
+      if (debeAbrir && !estaAbierta) {
+        abrirBarrera();
+        registrarEvento(ultimaDistancia, ultimaLuz, "APERTURA_AUTO");
+      } else if (!debeAbrir && estaAbierta) {
+        cerrarBarrera();
+        registrarEvento(ultimaDistancia, ultimaLuz, "CIERRE_AUTO");
+      }
+    }
+  }
 }

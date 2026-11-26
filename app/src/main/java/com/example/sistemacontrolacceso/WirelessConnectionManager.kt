@@ -175,6 +175,17 @@ class WirelessConnectionManager(
      */
     fun sendEsp8266Command(action: String, onResult: ((Boolean, String?) -> Unit)? = null) {
         val cleanIp = espTargetIp.replace("http://", "").replace("/", "").trim()
+
+        if (cleanIp.startsWith("COM", ignoreCase = true)) {
+            handler.post {
+                onResult?.invoke(
+                    false,
+                    "Error: '$cleanIp' es el puerto Serial USB de PC (COM), no una IP de red.\nConsulta el Monitor Serie en COM8 (115200 baudios) para obtener la IP Wi-Fi."
+                )
+            }
+            return
+        }
+
         val urlString = "http://$cleanIp/$action"
 
         Thread {
