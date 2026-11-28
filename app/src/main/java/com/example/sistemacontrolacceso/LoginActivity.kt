@@ -9,10 +9,15 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowInsetsCompat
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.ApiException
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.GoogleAuthProvider
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,26 +42,52 @@ class LoginActivity : AppCompatActivity() {
     private val clockHandler = Handler(Looper.getMainLooper())
     private val clockRunnable = object : Runnable {
         override fun run() {
-            val sdf = SimpleDateFormat("HH:mm:ss | dd/MM/yyyy", Locale.getDefault())
-            tvLoginClock.text = "🕒 ${sdf.format(Date())}"
-            clockHandler.postDelayed(this, 1000)
+            clockLabel.text = SimpleDateFormat("HH:mm:ss | dd/MM/yyyy", Locale.getDefault()).format(Date())
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private val signInLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        try {
+            val account = GoogleSignIn.getSignedInAccountFromIntent(result.data).getResult(ApiException::class.java)
+            val token = account.idToken
+            if (token.isNullOrBlank()) {
+                showError("Google no entregó un ID token. Revisa el OAuth Client ID Web y el SHA-1 en Firebase.")
+                return@registerForActivityResult
+            }
+            val credential = GoogleAuthProvider.getCredential(token, null)
+            FirebaseAuth.getInstance().signInWithCredential(credential)
+                .addOnSuccessListener { auth ->
+                    val user = auth.user
+                    if (user == null) showError("Firebase no devolvió un usuario autenticado.")
+                    else openMain(user.displayName ?: user.email ?: "Usuario Google")
+                }
+                .addOnFailureListener { showError("Falló la autenticación Firebase: ${it.localizedMessage}") }
+        } catch (error: ApiException) {
+            showError("No se pudo iniciar sesión con Google (código ${error.statusCode}).")
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SettingsManager.applyLocale(this)
-
         enableEdgeToEdge()
         setContentView(R.layout.activity_login)
 
         val root = findViewById<View>(R.id.loginRoot)
         SettingsManager.applyBackgroundTheme(this, root, isLoginScreen = true)
+        errorLabel = findViewById(R.id.tvLoginError)
+        clockLabel = findViewById(R.id.tvLoginClock)
+        loginButton = findViewById(R.id.btnLogin)
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val systemBars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom)
-            insets
+        // Se ocultan los campos de credenciales locales: no pueden saltarse Google.
+        findViewById<EditText>(R.id.etUsername).visibility = View.GONE
+        findViewById<EditText>(R.id.etPassword).visibility = View.GONE
+        loginButton.text = "CONTINUAR CON GOOGLE"
+        loginButton.setOnClickListener { startGoogleSignIn() }
+
+        findViewById<Button>(R.id.btnSettingsLogin).setOnClickListener {
+            SettingsManager.showSettingsDialog(this, root, true)
         }
 
         etUsername = findViewById(R.id.etUsername)
@@ -143,14 +174,23 @@ class LoginActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun procesarLogin() {
-        val user = etUsername.text.toString().trim()
-        val password = etPassword.text.toString()
+    override fun onResume() { super.onResume(); handler.post(clockTask) }
+    override fun onPause() { handler.removeCallbacks(clockTask); super.onPause() }
 
-        if (user.isEmpty() || password.isEmpty()) {
-            mostrarError("Por favor ingrese usuario y contraseña.")
+    private fun startGoogleSignIn() {
+        val id = resources.getIdentifier("default_web_client_id", "string", packageName)
+        val generatedId = if (id != 0) getString(id) else ""
+        val webClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID.ifBlank { generatedId }
+        if (webClientId.isBlank()) {
+            showError("Configura google_web_client_id en firebase.properties.")
             return
         }
+        val options = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestIdToken(webClientId)
+            .requestEmail()
+            .build()
+        signInLauncher.launch(GoogleSignIn.getClient(this, options).signInIntent)
+    }
 
         when (val result = SecurityManager.authenticate(this, user, password)) {
             is SecurityManager.AuthResult.Success -> {
@@ -178,8 +218,8 @@ class LoginActivity : AppCompatActivity() {
         }
     }
 
-    private fun mostrarError(mensaje: String) {
-        tvLoginError.text = mensaje
-        tvLoginError.visibility = View.VISIBLE
+    private fun showError(message: String) {
+        errorLabel.text = message
+        errorLabel.visibility = View.VISIBLE
     }
 }

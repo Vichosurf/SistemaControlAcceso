@@ -1,5 +1,6 @@
 package com.example.sistemacontrolacceso
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.net.HttpURLConnection
@@ -37,20 +38,12 @@ class WirelessConnectionManager(
     }
 
     data class WirelessFrame(
-        val seqNum: Int,
-        val command: String,
-        val payload: String,
-        val timestamp: Long,
-        val checksum: String,
-        val isVerified: Boolean
+        val seqNum: Int, val command: String, val payload: String,
+        val timestamp: Long, val checksum: String, val isVerified: Boolean
     )
-
     data class NetworkMetrics(
-        val latencyMs: Long,
-        val packetsSent: Int,
-        val packetsReceived: Int,
-        val packetLossPercent: Float,
-        val rssiDbm: Int
+        val latencyMs: Long, val packetsSent: Int, val packetsReceived: Int,
+        val packetLossPercent: Float, val rssiDbm: Int
     )
 
     private var currentState = ConnectionState.DISCONNECTED
@@ -87,6 +80,10 @@ class WirelessConnectionManager(
                 // Polling adaptativo para ahorro energético de batería (Paso 3)
                 handler.postDelayed(this, 2000)
             }
+            connectionRef?.addValueEventListener(connectionListener!!)
+        } catch (error: Exception) {
+            setState(ConnectionState.ERROR)
+            SecurityManager.logEvent("WIRELESS", "FIREBASE_INIT_ERROR", error.message ?: targetAddress, false)
         }
     }
 
@@ -143,9 +140,14 @@ class WirelessConnectionManager(
     }
 
     fun disconnect() {
-        stopHeartbeat()
-        updateState(ConnectionState.DISCONNECTED)
-        SecurityManager.logEvent("WIRELESS", "DISCONNECT", "Conexión inalámbrica finalizada por usuario", true)
+        connectionRef?.let { ref -> connectionListener?.let(ref::removeEventListener) }
+        database?.getReference("sensores")?.let { ref -> sensorListener?.let(ref::removeEventListener) }
+        database?.getReference("acceso")?.let { ref -> accessListener?.let(ref::removeEventListener) }
+        connectionListener = null
+        sensorListener = null
+        accessListener = null
+        setState(ConnectionState.DISCONNECTED)
+        SecurityManager.logEvent("WIRELESS", "DISCONNECT", "Escucha RTDB detenida", true)
     }
 
     /**
@@ -355,14 +357,19 @@ class WirelessConnectionManager(
         handler.postDelayed(heartbeatRunnable, 2000)
     }
 
-    private fun stopHeartbeat() {
-        isHeartbeatActive = false
-        handler.removeCallbacks(heartbeatRunnable)
+    private fun flushPending() {
+        val pending = JSONArray(prefs?.getString("queue", "[]") ?: "[]")
+        if (pending.length() == 0) return
+        val last = pending.getJSONObject(pending.length() - 1)
+        prefs?.edit()?.putString("queue", "[]")?.apply()
+        writeFrame(last)
     }
 
-    private fun updateState(state: ConnectionState) {
-        currentState = state
-        onStateChanged(state)
+    private fun setState(next: ConnectionState) {
+        if (state != next) {
+            state = next
+            handler.post { onStateChanged(next) }
+        }
     }
 
     fun getCurrentState() = currentState
