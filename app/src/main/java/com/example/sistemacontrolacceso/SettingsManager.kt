@@ -106,11 +106,11 @@ object SettingsManager {
     private fun confirmLogout(activity: Activity, user: String, onLogout: (() -> Unit)?) {
         val english = getLanguage(activity) == LANG_EN
         AlertDialog.Builder(activity)
-            .setTitle(if (english) "Logout Confirmation" else "Confirmar Cierre de Sesión")
-            .setMessage(if (english) "Are you sure you want to log out?" else "¿Está seguro que desea cerrar sesión?")
-            .setPositiveButton(if (english) "Yes, Logout" else "Sí, Cerrar Sesión") { _, _ ->
-                SecurityManager.logEvent(user, "LOGOUT", "Cierre de sesión realizado", true)
-                try { FirebaseAuth.getInstance().signOut() } catch (_: Exception) { }
+            .setTitle("🚪 $title")
+            .setMessage(message)
+            .setPositiveButton(posBtn) { _, _ ->
+                SecurityManager.clearActiveSession(activity)
+                SecurityManager.logEvent(user, "LOGOUT", "Cierre de sesión de operador realizado. Credenciales revocadas.", true)
                 onLogout?.invoke() ?: run {
                     val intent = Intent(activity, LoginActivity::class.java)
                     intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
